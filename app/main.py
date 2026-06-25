@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from typing import List, Optional
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse
@@ -40,8 +43,8 @@ app = FastAPI(
 # ── Models ────────────────────────────────────────────────────────────────────
 
 class PesquisaRequest(BaseModel):
-    prompts: list[str] | None = None
-    query: str | None = None
+    prompts: Optional[List[str]] = None
+    query: Optional[str] = None
 
     model_config = {"json_schema_extra": {
         "examples": [
