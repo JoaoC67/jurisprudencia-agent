@@ -4,8 +4,10 @@ import asyncio
 import base64
 import contextvars
 import logging
+import os
 import random
 import time
+import uuid
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -22,7 +24,26 @@ logger = logging.getLogger("juris.pipeline")
 _req_id: contextvars.ContextVar[str] = contextvars.ContextVar("juris_req_id", default="-")
 
 SKILLS_DIR = Path(__file__).parent.parent / "skills"
-CACHE_DIR = Path(__file__).parent.parent / "base" / "cache"
+
+# Railway não tem disco persistente por padrão: qualquer coisa gravada em
+# base/cache/ some no próximo deploy/restart. Se um volume estiver montado
+# (convenção RAILWAY_VOLUME_MOUNT_PATH), usamos ele; senão caímos no diretório
+# local do repo e avisamos alto que o cache é efêmero.
+_volume_mount = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+if _volume_mount:
+    CACHE_DIR = Path(_volume_mount) / "cache"
+else:
+    CACHE_DIR = Path(__file__).parent.parent / "base" / "cache"
+    logger.warning(
+        "RAILWAY_VOLUME_MOUNT_PATH não definida — cache em %s é EFÊMERO "
+        "(perdido a cada deploy/restart). Para persistir, anexe um volume no "
+        "Railway e configure a env var apontando para o mount path.",
+        CACHE_DIR,
+    )
+
+_CHAT_MAX_TOKENS = 4096
+# session_id -> {"messages": [...], "last_active": float (monotonic)}
+_CHAT_SESSIONS: dict[str, dict] = {}
 
 _client: AsyncAnthropic | None = None
 
@@ -53,13 +74,6 @@ def _extract_text(content: list) -> str:
             if text:
                 parts.append(text)
     return "\n\n".join(p for p in parts if p)
-
-
-def _to_dict(block) -> dict:
-    """Serialize a content block to a plain dict for the messages array."""
-    if hasattr(block, "model_dump"):
-        return block.model_dump()
-    return dict(getattr(block, "__dict__", {}))
 
 
 async def _retry_wait(rid: str, reason: str, attempt: int, base: int) -> None:
@@ -152,26 +166,16 @@ async def call_claude_with_search(
                 logger.warning("[%s] max_tokens=%d atingido — resposta pode estar truncada.", rid, max_tokens)
             break
 
-        if resp.stop_reason == "tool_use":
-            # web_search_20250305 is server-side and should not reach here.
-            # If it does, we acknowledge each tool_use with an empty result so Claude
-            # can continue — we never fabricate search results.
-            tool_blocks = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
-            if not tool_blocks:
-                logger.warning("[%s] tool_use stop sem blocks — encerrando.", rid)
-                break
-            messages.append({"role": "assistant", "content": [_to_dict(b) for b in resp.content]})
-            messages.append({
-                "role": "user",
-                "content": [
-                    {"type": "tool_result", "tool_use_id": getattr(b, "id", ""), "content": ""}
-                    for b in tool_blocks
-                ],
-            })
-            logger.info("[%s] tool_use para %d block(s) — continuando com resultado vazio.", rid, len(tool_blocks))
-            continue
-
-        logger.warning("[%s] stop_reason inesperado '%s' — encerrando.", rid, resp.stop_reason)
+        # web_search_20250305 é server-side: a Anthropic executa a busca internamente
+        # e a resposta final vem com stop_reason="end_turn" já com os resultados
+        # embutidos. Um stop_reason="tool_use" aqui seria inesperado — e simular um
+        # tool_result vazio para "empurrar" o modelo adiante arriscaria produzir uma
+        # resposta jurídica sobre uma pesquisa que na prática não aconteceu. Preferimos
+        # parar e sinalizar alto a continuar silenciosamente com dado fabricado.
+        logger.error(
+            "[%s] stop_reason inesperado '%s' (esperado end_turn/max_tokens) — "
+            "encerrando sem fabricar tool_result.", rid, resp.stop_reason,
+        )
         break
 
     return _extract_text(last_content), {"input_tokens": total_input, "output_tokens": total_output}
@@ -216,11 +220,14 @@ async def run_analise(documento: str) -> tuple[str, dict]:
     resp = await _call_with_retry(
         system=system,
         messages=[{"role": "user", "content": f"Analise o documento jurídico abaixo e execute todos os passos da skill.\n\n{documento}"}],
-        max_tokens=8192,
+        max_tokens=20000,
     )
     text = _extract_text(list(resp.content))
     usage = {"input_tokens": resp.usage.input_tokens, "output_tokens": resp.usage.output_tokens}
+    if resp.stop_reason == "max_tokens":
+        logger.warning("[%s] max_tokens atingido — resposta truncada.", rid)
     logger.info("[%s] Análise texto concluída em %.1fs", rid, time.monotonic() - t0)
+    _save_cache(f"analise-texto-{rid}", text)
     return text, usage
 
 
@@ -241,9 +248,117 @@ async def run_analise_pdf(file_bytes: bytes) -> tuple[str, dict]:
                 {"type": "text", "text": "Analise o documento jurídico acima e execute todos os passos da skill."},
             ],
         }],
-        max_tokens=8192,
+        max_tokens=20000,
     )
     text = _extract_text(list(resp.content))
     usage = {"input_tokens": resp.usage.input_tokens, "output_tokens": resp.usage.output_tokens}
+    if resp.stop_reason == "max_tokens":
+        logger.warning("[%s] max_tokens atingido — resposta truncada.", rid)
     logger.info("[%s] Análise PDF concluída em %.1fs", rid, time.monotonic() - t0)
+    _save_cache(f"analise-pdf-{rid}", text)
     return text, usage
+
+
+def _new_session(first_user_content: list[dict]) -> str:
+    """Create a chat session seeded with the document as the first cached user turn."""
+    session_id = uuid.uuid4().hex[:12]
+    _CHAT_SESSIONS[session_id] = {
+        "messages": [{"role": "user", "content": first_user_content}],
+        "last_active": time.monotonic(),
+    }
+    return session_id
+
+
+def purge_expired_chat_sessions() -> int:
+    """Remove sessões inativas há mais de settings.chat_session_ttl_seconds. Retorna quantas."""
+    cutoff = time.monotonic() - settings.chat_session_ttl_seconds
+    expired = [sid for sid, s in _CHAT_SESSIONS.items() if s["last_active"] < cutoff]
+    for sid in expired:
+        del _CHAT_SESSIONS[sid]
+    return len(expired)
+
+
+async def _run_chat_turn(session_id: str) -> tuple[str, dict]:
+    """Call Claude with the full session history and append the assistant reply."""
+    rid = _req_id.get()
+    session = _CHAT_SESSIONS[session_id]
+    session["last_active"] = time.monotonic()
+    messages = session["messages"]
+    system = load_skill("conversa-juridica")
+
+    resp = await _call_with_retry(system=system, messages=messages, max_tokens=_CHAT_MAX_TOKENS)
+    text = _extract_text(list(resp.content))
+    usage = {
+        "input_tokens": resp.usage.input_tokens,
+        "cache_creation_tokens": getattr(resp.usage, "cache_creation_input_tokens", 0) or 0,
+        "cache_read_tokens": getattr(resp.usage, "cache_read_input_tokens", 0) or 0,
+        "output_tokens": resp.usage.output_tokens,
+    }
+    if resp.stop_reason == "max_tokens":
+        logger.warning("[%s] chat %s: max_tokens atingido — resposta truncada.", rid, session_id)
+
+    messages.append({"role": "assistant", "content": text})
+    return text, usage
+
+
+async def start_chat_texto(documento: str) -> tuple[str, str, dict]:
+    """Start a chat session seeded with a plain-text legal document."""
+    rid = _req_id.get()
+    t0 = time.monotonic()
+    logger.info("[%s] Iniciando chat (texto): %d chars", rid, len(documento))
+
+    content = [{
+        "type": "text",
+        "text": f"Documento jurídico carregado nesta sessão:\n\n{documento}\n\n"
+                f"Apresente-se brevemente e resuma em poucas linhas do que trata o "
+                f"documento, convidando o usuário a fazer perguntas.",
+        "cache_control": {"type": "ephemeral"},
+    }]
+    session_id = _new_session(content)
+    text, usage = await _run_chat_turn(session_id)
+    logger.info("[%s] Chat %s iniciado em %.1fs", rid, session_id, time.monotonic() - t0)
+    return session_id, text, usage
+
+
+async def start_chat_pdf(file_bytes: bytes) -> tuple[str, str, dict]:
+    """Start a chat session seeded with a PDF legal document."""
+    rid = _req_id.get()
+    t0 = time.monotonic()
+    logger.info("[%s] Iniciando chat (PDF): %.1f KB", rid, len(file_bytes) / 1024)
+
+    b64 = base64.standard_b64encode(file_bytes).decode()
+    content = [
+        {
+            "type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": b64},
+            "cache_control": {"type": "ephemeral"},
+        },
+        {
+            "type": "text",
+            "text": "Documento jurídico acima carregado nesta sessão. Apresente-se "
+                    "brevemente e resuma em poucas linhas do que trata o documento, "
+                    "convidando o usuário a fazer perguntas.",
+        },
+    ]
+    session_id = _new_session(content)
+    text, usage = await _run_chat_turn(session_id)
+    logger.info("[%s] Chat %s iniciado em %.1fs", rid, session_id, time.monotonic() - t0)
+    return session_id, text, usage
+
+
+async def send_chat_message(session_id: str, pergunta: str) -> tuple[str, dict]:
+    """Send a follow-up question in an existing chat session."""
+    if session_id not in _CHAT_SESSIONS:
+        raise KeyError(session_id)
+
+    rid = _req_id.get()
+    t0 = time.monotonic()
+    _CHAT_SESSIONS[session_id]["messages"].append({"role": "user", "content": pergunta})
+    text, usage = await _run_chat_turn(session_id)
+    logger.info("[%s] Chat %s respondido em %.1fs", rid, session_id, time.monotonic() - t0)
+    return text, usage
+
+
+def end_chat_session(session_id: str) -> bool:
+    """Discard a chat session's history. Returns False if it didn't exist."""
+    return _CHAT_SESSIONS.pop(session_id, None) is not None

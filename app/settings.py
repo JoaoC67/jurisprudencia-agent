@@ -11,6 +11,16 @@ class Settings(BaseSettings):
     api_max_retries: int = 3
     web_search_max_uses: int = 30
 
+    # Chave exigida no header `X-API-Key` para todas as rotas exceto /health.
+    # Vazio = sem autenticação (aceitável só em dev local; um WARNING é logado no startup).
+    agent_api_key: str = ""
+
+    # Janela deslizante simples de rate limit, por chave/IP, nas rotas que chamam a Anthropic.
+    rate_limit_per_minute: int = 20
+
+    # Sessões de chat em memória são descartadas após esse tempo de inatividade.
+    chat_session_ttl_seconds: int = 7200  # 2h
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @field_validator("claude_model")
@@ -43,6 +53,20 @@ class Settings(BaseSettings):
     def _validate_search_uses(cls, v: int) -> int:
         if v < 1 or v > 100:
             raise ValueError("WEB_SEARCH_MAX_USES deve estar entre 1 e 100")
+        return v
+
+    @field_validator("rate_limit_per_minute")
+    @classmethod
+    def _validate_rate_limit(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("RATE_LIMIT_PER_MINUTE deve ser >= 1")
+        return v
+
+    @field_validator("chat_session_ttl_seconds")
+    @classmethod
+    def _validate_chat_ttl(cls, v: int) -> int:
+        if v < 60:
+            raise ValueError("CHAT_SESSION_TTL_SECONDS deve ser >= 60")
         return v
 
 
