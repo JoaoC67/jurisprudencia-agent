@@ -103,6 +103,14 @@ Nível 4 — Agregadores (validação cruzada, não como fonte primária)
 Antes de iniciar qualquer pesquisa, verifique se existe cache válido (menos de 30 dias)
 em `base/cache/` para o mesmo tema. Se existir, retorne o cache ao invés de repetir a pesquisa.
 
+> **Nota (execução via API/serviço hospedado):** quando esta skill roda através do
+> `jurisprudencia-agent` (FastAPI), o Passo 0 é executado automaticamente pelo serviço
+> **antes** de te acionar — o modelo não recebe `Read`/`Write` nessa via, então não há
+> como fazer essa checagem dentro da conversa. Se você está recebendo este prompt, é
+> porque o serviço já verificou e não havia cache válido; não é preciso (nem possível)
+> repetir a checagem aqui. `Read`/`Write`/`Bash` continuam válidos apenas quando esta
+> skill roda interativamente (ex: Claude Code com filesystem local).
+
 ```
 base/
 └── cache/

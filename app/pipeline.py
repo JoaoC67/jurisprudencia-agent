@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import hashlib
 import logging
 import os
 import random
+import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -131,11 +133,17 @@ async def call_claude_with_search(
     max_tokens: int = 16000,
 ) -> tuple[str, dict]:
     """
-    Run an agentic Claude session with the web_search_20250305 built-in tool.
+    Run an agentic Claude session with the web_search_20250305 and web_fetch_20260318
+    built-in tools.
 
-    web_search_20250305 is server-side: Anthropic executes searches internally
-    and the final response has stop_reason="end_turn" with results embedded.
-    The loop below is a safety net for any tool_use turns that might occur.
+    Both are server-side: Anthropic executes searches/fetches internally and embeds
+    the results in the response. A single turn normally ends in stop_reason="end_turn",
+    but a turn doing a lot of server-side tool work (many searches/fetches, as this
+    skill's "≥3 queries por tese" + "WebFetch em cada julgado" protocol requires) can
+    come back with stop_reason="pause_turn" instead — that's not an error, it's
+    Anthropic asking the client to resume the same turn. We loop on that. Any other
+    stop_reason (refusal, context window exceeded) is surfaced as an explicit error
+    instead of being silently swallowed into a partial "final" report.
     """
     rid = _req_id.get()
     messages: list[dict] = [{"role": "user", "content": user_prompt}]
@@ -144,13 +152,19 @@ async def call_claude_with_search(
             "type": "web_search_20250305",
             "name": "web_search",
             "max_uses": settings.web_search_max_uses,
-        }
+        },
+        {
+            "type": "web_fetch_20260318",
+            "name": "web_fetch",
+            "max_uses": settings.web_fetch_max_uses,
+            "citations": {"enabled": True},
+        },
     ]
     total_input = 0
     total_output = 0
     last_content: list = []
 
-    for turn in range(20):  # hard cap — prevents runaway loops
+    for turn in range(20):  # hard cap — prevents runaway pause_turn loops
         resp = await _call_with_retry(system=system, messages=messages, tools=tools, max_tokens=max_tokens)
         total_input += resp.usage.input_tokens
         total_output += resp.usage.output_tokens
@@ -161,24 +175,73 @@ async def call_claude_with_search(
             rid, turn, resp.stop_reason, resp.usage.input_tokens, resp.usage.output_tokens,
         )
 
-        if resp.stop_reason in ("end_turn", "max_tokens"):
-            if resp.stop_reason == "max_tokens":
-                logger.warning("[%s] max_tokens=%d atingido — resposta pode estar truncada.", rid, max_tokens)
+        if resp.stop_reason in ("end_turn", "stop_sequence"):
             break
 
-        # web_search_20250305 é server-side: a Anthropic executa a busca internamente
-        # e a resposta final vem com stop_reason="end_turn" já com os resultados
-        # embutidos. Um stop_reason="tool_use" aqui seria inesperado — e simular um
-        # tool_result vazio para "empurrar" o modelo adiante arriscaria produzir uma
-        # resposta jurídica sobre uma pesquisa que na prática não aconteceu. Preferimos
-        # parar e sinalizar alto a continuar silenciosamente com dado fabricado.
+        if resp.stop_reason == "max_tokens":
+            logger.warning("[%s] max_tokens=%d atingido — resposta pode estar truncada.", rid, max_tokens)
+            break
+
+        if resp.stop_reason == "pause_turn":
+            # Turno pausado pela Anthropic no meio de uma sequência longa de
+            # buscas/fetches server-side. Protocolo: reenviar o conteúdo pausado
+            # como turno do assistant e deixar o modelo continuar de onde parou.
+            logger.info("[%s] turno %d pausado (pause_turn) — continuando.", rid, turn)
+            messages.append({"role": "assistant", "content": last_content})
+            continue
+
+        if resp.stop_reason == "refusal":
+            raise RuntimeError(f"[{rid}] Claude recusou a pesquisa (stop_reason=refusal) no turno {turn}.")
+
+        if resp.stop_reason == "model_context_window_exceeded":
+            raise RuntimeError(
+                f"[{rid}] Janela de contexto excedida no turno {turn} — "
+                "reduza o número de prompts/temas por requisição."
+            )
+
+        # web_search/web_fetch são server-side: a Anthropic executa a busca/fetch
+        # internamente e a resposta final normalmente vem com stop_reason="end_turn"
+        # já com os resultados embutidos. Um stop_reason="tool_use" aqui seria
+        # inesperado — e simular um tool_result vazio para "empurrar" o modelo
+        # adiante arriscaria produzir uma resposta jurídica sobre uma pesquisa que
+        # na prática não aconteceu. Preferimos parar e sinalizar alto a continuar
+        # silenciosamente com dado fabricado.
         logger.error(
-            "[%s] stop_reason inesperado '%s' (esperado end_turn/max_tokens) — "
-            "encerrando sem fabricar tool_result.", rid, resp.stop_reason,
+            "[%s] stop_reason inesperado '%s' — encerrando sem fabricar tool_result.", rid, resp.stop_reason,
         )
         break
+    else:
+        logger.error(
+            "[%s] limite de 20 turnos atingido ainda em pause_turn — resposta pode estar incompleta.", rid,
+        )
 
     return _extract_text(last_content), {"input_tokens": total_input, "output_tokens": total_output}
+
+
+_CACHE_MAX_AGE_DAYS = 30  # mesmo prazo declarado no Passo 0 da skill jurisprudencia
+
+
+def _slugify(text: str, max_len: int = 60) -> str:
+    """Lowercase, hyphen-separated slug for human-readable cache filenames."""
+    text = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    return text[:max_len] or "tema"
+
+
+def _cache_stub_for_prompts(prompts: list[str]) -> str:
+    """
+    Deterministic cache key for a batch of research prompts: a readable slug
+    from the first prompt's theme + a short content hash, so two different
+    prompt sets that happen to start with similar words never collide.
+
+    Needed because the skill's own "Passo 0 — verificar cache" can't run
+    inside the model's turn (this service never grants it the Read/Write
+    tools listed in SKILL.md) — the check has to happen here, in Python,
+    before the Claude call is even made.
+    """
+    first_line = next((ln.strip() for ln in prompts[0].splitlines() if ln.strip()), "pesquisa") if prompts else "pesquisa"
+    slug = _slugify(first_line)
+    digest = hashlib.sha256("\x1e".join(p.strip() for p in prompts).encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}"
 
 
 def _save_cache(slug: str, content: str) -> None:
@@ -191,11 +254,38 @@ def _save_cache(slug: str, content: str) -> None:
         logger.debug("Cache não salvo (não crítico).", exc_info=True)
 
 
+def _load_fresh_cache(stub: str, max_age_days: int = _CACHE_MAX_AGE_DAYS) -> str | None:
+    """Return the freshest cached result for `stub` if younger than max_age_days, else None."""
+    try:
+        candidates = sorted(CACHE_DIR.glob(f"{stub}-*.md"), reverse=True)
+    except Exception:
+        return None
+    cutoff = datetime.now(ZoneInfo("America/Sao_Paulo")) - timedelta(days=max_age_days)
+    for path in candidates:
+        date_str = path.stem[len(stub) + 1:]
+        try:
+            file_date = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=ZoneInfo("America/Sao_Paulo"))
+        except ValueError:
+            continue
+        if file_date >= cutoff:
+            try:
+                return path.read_text(encoding="utf-8")
+            except Exception:
+                return None
+    return None
+
+
 async def run_pesquisa(prompts: list[str]) -> tuple[str, dict]:
     """Run jurisprudência research for one or more structured prompts."""
     rid = _req_id.get()
     t0 = time.monotonic()
     logger.info("[%s] Pesquisa jurisprudencial: %d prompt(s)", rid, len(prompts))
+
+    stub = _cache_stub_for_prompts(prompts)
+    cached = _load_fresh_cache(stub)
+    if cached is not None:
+        logger.info("[%s] Cache válido (<%dd) para '%s' — pesquisa não repetida.", rid, _CACHE_MAX_AGE_DAYS, stub)
+        return cached, {"input_tokens": 0, "output_tokens": 0, "cache_hit": True}
 
     system = load_skill("jurisprudencia")
     sep = "\n\n" + "─" * 60 + "\n\n"
@@ -206,8 +296,8 @@ async def run_pesquisa(prompts: list[str]) -> tuple[str, dict]:
 
     text, usage = await call_claude_with_search(system=system, user_prompt=user_prompt)
     logger.info("[%s] Pesquisa concluída em %.1fs | %d+%d tokens", rid, time.monotonic() - t0, usage["input_tokens"], usage["output_tokens"])
-    _save_cache(f"pesquisa-{rid}", text)
-    return text, usage
+    _save_cache(stub, text)
+    return text, {**usage, "cache_hit": False}
 
 
 async def run_analise(documento: str) -> tuple[str, dict]:
@@ -265,6 +355,11 @@ def _new_session(first_user_content: list[dict]) -> str:
     _CHAT_SESSIONS[session_id] = {
         "messages": [{"role": "user", "content": first_user_content}],
         "last_active": time.monotonic(),
+        # Serializa turnos concorrentes na mesma sessão: sem isso, duas mensagens
+        # simultâneas de /chat/mensagem para o mesmo session_id podem ambas
+        # anexar um turno "user" antes de qualquer "assistant" responder,
+        # quebrando a alternância exigida pela API e corrompendo a sessão.
+        "lock": asyncio.Lock(),
     }
     return session_id
 
@@ -348,13 +443,19 @@ async def start_chat_pdf(file_bytes: bytes) -> tuple[str, str, dict]:
 
 async def send_chat_message(session_id: str, pergunta: str) -> tuple[str, dict]:
     """Send a follow-up question in an existing chat session."""
-    if session_id not in _CHAT_SESSIONS:
+    session = _CHAT_SESSIONS.get(session_id)
+    if session is None:
         raise KeyError(session_id)
 
     rid = _req_id.get()
     t0 = time.monotonic()
-    _CHAT_SESSIONS[session_id]["messages"].append({"role": "user", "content": pergunta})
-    text, usage = await _run_chat_turn(session_id)
+    # Append + chamada + append da resposta precisam ser atômicos por sessão:
+    # sem o lock, duas requisições concorrentes para o mesmo session_id podem
+    # intercalar dois turnos "user" seguidos e quebrar a alternância exigida
+    # pela API Anthropic, corrompendo a sessão para sempre.
+    async with session["lock"]:
+        session["messages"].append({"role": "user", "content": pergunta})
+        text, usage = await _run_chat_turn(session_id)
     logger.info("[%s] Chat %s respondido em %.1fs", rid, session_id, time.monotonic() - t0)
     return text, usage
 

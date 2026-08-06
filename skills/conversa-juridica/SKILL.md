@@ -1,3 +1,15 @@
+---
+name: conversa-juridica
+version: 1.0.0
+description: Conversa contínua sobre um documento jurídico (petição, contestação, contrato, parecer) já carregado na sessão — discute teses, riscos e estratégia com um advogado que já leu o texto.
+triggers:
+  - e sobre a cláusula
+  - isso muda se
+  - qual o prazo aqui
+  - continuando a conversa sobre o documento
+allowed-tools: []
+---
+
 # Skill: conversa-juridica
 
 ## Persona

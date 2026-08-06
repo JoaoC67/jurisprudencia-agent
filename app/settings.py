@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     api_timeout_seconds: float = 300.0
     api_max_retries: int = 3
     web_search_max_uses: int = 30
+    web_fetch_max_uses: int = 30
 
     # Chave exigida no header `X-API-Key` para todas as rotas exceto /health.
     # Vazio = sem autenticação (aceitável só em dev local; um WARNING é logado no startup).
@@ -53,6 +54,13 @@ class Settings(BaseSettings):
     def _validate_search_uses(cls, v: int) -> int:
         if v < 1 or v > 100:
             raise ValueError("WEB_SEARCH_MAX_USES deve estar entre 1 e 100")
+        return v
+
+    @field_validator("web_fetch_max_uses")
+    @classmethod
+    def _validate_fetch_uses(cls, v: int) -> int:
+        if v < 1 or v > 100:
+            raise ValueError("WEB_FETCH_MAX_USES deve estar entre 1 e 100")
         return v
 
     @field_validator("rate_limit_per_minute")
